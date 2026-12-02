@@ -95,14 +95,47 @@ function Set-Placeholder($document, $placeholder, $value) {
     $null = $range.Find.Execute($placeholder, $true, $false, $false, $false, $false, $true, 0, $false, $value, 2)
 }
 
+# Windows may switch the default printer by itself ("Let Windows manage my default printer"),
+# then labels silently go to another printer. So the label printer is remembered in the config
+# on the first print and every label goes to it.
+function Get-LabelPrinter($config) {
+    if (-not [string]::IsNullOrWhiteSpace($config.printer)) {
+        return [string]$config.printer
+    }
+    $default = Get-CimInstance -ClassName Win32_Printer -Filter "Default = TRUE" | Select-Object -First 1
+    if ($null -eq $default) {
+        throw "no default printer"
+    }
+    $config.printer = [string]$default.Name
+    try {
+        $config | ConvertTo-Json | Set-Content -Path $configPath -Encoding UTF8
+        Write-AgentLog "label printer remembered: $($config.printer)"
+    } catch {
+        Write-AgentLog "could not save printer to config: $($_.Exception.Message)"
+    }
+    return [string]$config.printer
+}
+
+function Assert-PrinterReady($printerName) {
+    $escaped = $printerName.Replace("\", "\\").Replace("'", "\'")
+    $printer = Get-CimInstance -ClassName Win32_Printer -Filter "Name = '$escaped'" | Select-Object -First 1
+    if ($null -eq $printer) {
+        throw "printer not found: $printerName"
+    }
+    # PrinterStatus 7 = offline; WorkOffline = "use printer offline" is checked.
+    if ($printer.WorkOffline -or [int]$printer.PrinterStatus -eq 7) {
+        throw "printer offline: $printerName"
+    }
+}
+
 function Print-Label($config, $phone, $name) {
     if (-not (Test-Path $templatePath)) {
         throw "template not found: $templatePath"
     }
+    $printerName = Get-LabelPrinter $config
+    Assert-PrinterReady $printerName
     $word = Get-Word
-    if (-not [string]::IsNullOrWhiteSpace($config.printer)) {
-        $word.ActivePrinter = $config.printer
-    }
+    $word.ActivePrinter = $printerName
     $document = $null
     try {
         # Open read-only: the template file itself is never changed.
@@ -110,6 +143,7 @@ function Print-Label($config, $phone, $name) {
         Set-Placeholder $document "{PHONE}" $phone
         Set-Placeholder $document "{NAME}" $name
         $document.PrintOut()
+        return $printerName
     } finally {
         if ($null -ne $document) {
             try { $document.Close(0) } catch { }
@@ -121,9 +155,9 @@ function Print-Label($config, $phone, $name) {
 if ($testMode) {
     # Test print without the bot: label_print_agent.ps1 -TestPhone 89991234567 -TestName Test
     try {
-        Print-Label (Read-AgentConfig) $TestPhone $TestName
-        Write-AgentLog "test label printed"
-        Write-Host "Test label sent to the printer."
+        $usedPrinter = Print-Label (Read-AgentConfig) $TestPhone $TestName
+        Write-AgentLog "test label printed on $usedPrinter"
+        Write-Host "Test label sent to the printer: $usedPrinter"
     } finally {
         Close-Word
     }
@@ -152,9 +186,9 @@ while ($true) {
         $job = $response.job
         if ($null -ne $job) {
             try {
-                Print-Label $config ([string]$job.phone) ([string]$job.name)
-                $null = Invoke-BotApi $config "/api/labels/$($job.id)/result" @{ ok = $true }
-                Write-AgentLog "printed job $($job.id)"
+                $usedPrinter = Print-Label $config ([string]$job.phone) ([string]$job.name)
+                $null = Invoke-BotApi $config "/api/labels/$($job.id)/result" @{ ok = $true; printer = $usedPrinter }
+                Write-AgentLog "printed job $($job.id) on $usedPrinter"
             } catch {
                 $message = $_.Exception.Message
                 Write-AgentLog "print failed job $($job.id): $message"

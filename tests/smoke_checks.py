@@ -2388,14 +2388,25 @@ def test_delivery_collection_item_and_missing_markers():
     for marker in [
         'safe_answer_callback_query(call.id, "Сборка уже завершена или удалена.", show_alert=True)',
         "if delivery_entry.collector_user_id",
-        "ForDelivery.collector_user_id == call.from_user.id",
+        "find_live_delivery_entry_for_orphan_item(session, item, call.from_user.id)",
         "item.delivery_id = delivery_entry.id",
     ]:
         if marker not in placed_callback_block:
             raise AssertionError(f"delivery placed callback stale delivery guard missing {marker}")
+    # Старый товар нельзя привязать к чужому клиенту: только та же корзина и только живой резерв.
+    orphan_block = main_text.split("def find_live_delivery_entry_for_orphan_item(", 1)[1].split("\n\n\n", 1)[0]
+    for marker in [
+        "Reservations.id == item.reservation_id",
+        "ForDelivery.collector_user_id == collector_user_id",
+        "if normalize_phone(root.phone) in owner_phones or root.phone in owner_phones:",
+    ]:
+        if marker not in orphan_block:
+            raise AssertionError(f"orphan delivery item binding guard missing {marker}")
+    if "live_entries[0]" in orphan_block:
+        raise AssertionError("orphan delivery item must not fall back to any live delivery of the collector")
     assert_marker_order(
         placed_callback_block,
-        "ForDelivery.collector_user_id == call.from_user.id",
+        "find_live_delivery_entry_for_orphan_item(session, item, call.from_user.id)",
         'safe_answer_callback_query(call.id, "Сборка уже завершена или удалена.", show_alert=True)',
         "placed callback must rebind live cart before treating collection as deleted",
     )
@@ -4472,6 +4483,24 @@ def test_phone_match_watch_logic():
 
     main_text = (ROOT / "main.py").read_text(encoding="utf-8")
     assert "    start_phone_match_worker()\n" in main_text
+
+
+def test_old_reservations_return_markers():
+    main_text = (ROOT / "main.py").read_text(encoding="utf-8")
+    assert "OLD_RESERVATION_RETURN_DAYS = 45" in main_text
+    show_block = main_text.split("def show_old_reservations(", 1)[1].split("\n\n\n", 1)[0]
+    assert "if not require_creator(message):" in show_block
+    confirm_block = main_text.split("def confirm_old_reservations_return(", 1)[1].split("\n\n\n", 1)[0]
+    assert "if not is_creator(call.from_user.id):" in confirm_block
+    assert confirm_block.index("safe_answer_callback_query(call.id)") < confirm_block.index("threading.Thread(")
+    collect_block = main_text.split("def collect_old_reservations(", 1)[1].split("\n\n\n", 1)[0]
+    assert "Reservations.created_at < cutoff" in collect_block
+    assert "in_delivery_user_ids" in collect_block
+    return_block = main_text.split("def return_old_reservation(", 1)[1].split("\n\n\n", 1)[0]
+    assert "remove_reservation_from_cart(session, reservation, stats, queued_notifications)" in return_block
+    republish_block = main_text.split("def mark_post_for_channel_republish(", 1)[1].split("\n\n\n", 1)[0]
+    assert "delete_delivered_channel_post_message(" in republish_block
+    assert republish_block.index("if post.message_id:\n                # ") < republish_block.index("post.is_sent = False")
 
 
 def main():

@@ -4997,6 +4997,195 @@ def clear_processed(user_id):
     return clear_client_cart(user_id, processed_only=True)
 
 
+# ---------------------------------------------------------------- возврат старых броней на канал
+OLD_RESERVATION_RETURN_DAYS = 45
+OLD_RESERVATION_RETURN_DELAY_SECONDS = 0.35
+old_reservation_return_lock = threading.Lock()
+
+
+def old_reservation_cutoff():
+    return now_local() - timedelta(days=OLD_RESERVATION_RETURN_DAYS)
+
+
+def collect_old_reservations(session, cutoff):
+    """Брони старше 1,5 месяца. Клиентов, которые сейчас в доставке, и брони без поста не трогаем."""
+    rows = session.query(
+        Reservations.id, Reservations.user_id, Reservations.post_id, Reservations.quantity, Reservations.old_price,
+    ).filter(
+        Reservations.created_at != None,
+        Reservations.created_at < cutoff,
+    ).order_by(Reservations.id).all()
+    in_delivery_user_ids = {user_id for (user_id,) in session.query(ForDelivery.user_id).all()}
+    post_ids = {row.post_id for row in rows}
+    existing_post_ids = {
+        post_id for (post_id,) in session.query(Posts.id).filter(Posts.id.in_(post_ids)).all()
+    } if post_ids else set()
+    result = {"ready": [], "in_delivery": 0, "missing_post": 0}
+    for row in rows:
+        if row.user_id in in_delivery_user_ids:
+            result["in_delivery"] += 1
+        elif row.post_id not in existing_post_ids:
+            result["missing_post"] += 1
+        else:
+            result["ready"].append(row)
+    return result
+
+
+def build_old_reservations_summary_text(found):
+    ready = found["ready"]
+    lines = [
+        f"Брони старше {OLD_RESERVATION_RETURN_DAYS} дней:",
+        f"Броней: {len(ready)}",
+        f"Штук товара: {sum(max(int(row.quantity or 0), 1) for row in ready)}",
+        f"Постов: {len({row.post_id for row in ready})}",
+        f"Клиентов: {len({row.user_id for row in ready})}",
+        f"На сумму: {sum(max(int(row.quantity or 0), 1) * int(row.old_price or 0) for row in ready)} ₽",
+    ]
+    if found["in_delivery"]:
+        lines.append(f"Не трогаю — клиенты сейчас в доставке: {found['in_delivery']}")
+    if found["missing_post"]:
+        lines.append(f"Не трогаю — пост уже удалён: {found['missing_post']}")
+    return "\n".join(lines)
+
+
+def return_old_reservation(reservation_id, cutoff):
+    """Убирает одну старую бронь из корзины так же, как админ: товар уходит следующему в очереди
+    или возвращается на склад. Возвращает post_id, если товар вернулся на склад."""
+    stats = empty_cart_cleanup_stats()
+    queued_notifications = []
+    with Session(bind=engine) as session:
+        reservation = session.query(Reservations).filter(
+            Reservations.id == reservation_id,
+        ).with_for_update().first()
+        if not reservation or reservation.created_at is None or reservation.created_at >= cutoff:
+            return None
+        if session.query(ForDelivery.id).filter(ForDelivery.user_id == reservation.user_id).first():
+            return None
+        client = session.query(Clients).filter(Clients.user_id == reservation.user_id).first()
+        post_id = remove_reservation_from_cart(session, reservation, stats, queued_notifications)
+        if client and client.phone:
+            cleanup_or_refresh_for_delivery_by_phone(session, client.phone)
+        session.commit()
+    send_queue_transfer_notifications(queued_notifications)
+    return post_id if stats.get("returned") else None
+
+
+def mark_post_for_channel_republish(post_id):
+    """Старый пост убирается из канала, товар попадает в «Отправить посты в канал» (is_sent=false)."""
+    with Session(bind=engine) as session:
+        post = session.query(Posts).filter(Posts.id == post_id).with_for_update().first()
+        if not post or int(post.quantity or 0) <= 0:
+            return False
+        if post.message_id:
+            delete_delivered_channel_post_message(
+                post,
+                source="old_reservations",
+                disable_reason="Товар возвращается на канал",
+            )
+            if post.message_id:
+                # Старое сообщение удалить не получилось — не публикуем второй раз, чтобы не было дубля.
+                session.commit()
+                return False
+        post.is_sent = False
+        session.commit()
+        return True
+
+
+def run_old_reservations_return(chat_id):
+    if not old_reservation_return_lock.acquire(blocking=False):
+        safe_send_message(bot, chat_id, "Возврат старых броней уже идёт.", logger=logger)
+        return
+    try:
+        cutoff = old_reservation_cutoff()
+        with Session(bind=engine) as session:
+            reservation_ids = [row.id for row in collect_old_reservations(session, cutoff)["ready"]]
+        returned_post_ids = []
+        removed_count = 0
+        for index, reservation_id in enumerate(reservation_ids):
+            if index:
+                time.sleep(OLD_RESERVATION_RETURN_DELAY_SECONDS)
+            try:
+                post_id = return_old_reservation(reservation_id, cutoff)
+                removed_count += 1
+            except Exception:
+                logger.exception("Old reservation return failed reservation_id=%s", reservation_id)
+                continue
+            if post_id and post_id not in returned_post_ids:
+                returned_post_ids.append(post_id)
+
+        republished_count = 0
+        for index, post_id in enumerate(returned_post_ids):
+            if index:
+                time.sleep(OLD_RESERVATION_RETURN_DELAY_SECONDS)
+            try:
+                if mark_post_for_channel_republish(post_id):
+                    republished_count += 1
+            except Exception:
+                logger.exception("Old reservation post republish failed post_id=%s", post_id)
+
+        logger.info(
+            "Old reservations returned: reservations=%s removed=%s posts_to_channel=%s",
+            len(reservation_ids), removed_count, republished_count,
+        )
+        safe_send_message(
+            bot,
+            chat_id,
+            f"Готово. Убрано из корзин: {removed_count} из {len(reservation_ids)}.\n"
+            f"Постов готово к отправке в канал: {republished_count}.\n"
+            "Нажмите «📢 Отправить посты в канал», чтобы выложить их.",
+            logger=logger,
+        )
+    finally:
+        old_reservation_return_lock.release()
+
+
+@bot.message_handler(commands=["old_reservations"])
+def show_old_reservations(message):
+    if not require_creator(message):
+        return
+    with Session(bind=engine) as session:
+        found = collect_old_reservations(session, old_reservation_cutoff())
+    if not found["ready"]:
+        safe_send_message(bot, message.chat.id, build_old_reservations_summary_text(found), logger=logger)
+        return
+    keyboard = InlineKeyboardMarkup()
+    keyboard.row(
+        InlineKeyboardButton("Да, вернуть на канал", callback_data="old_res_return_yes"),
+        InlineKeyboardButton("Нет", callback_data="old_res_return_no"),
+    )
+    safe_send_message(
+        bot,
+        message.chat.id,
+        build_old_reservations_summary_text(found) + "\n\nУбрать эти брони из корзин и вернуть товар на канал?",
+        reply_markup=keyboard,
+        logger=logger,
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data in {"old_res_return_yes", "old_res_return_no"})
+def confirm_old_reservations_return(call):
+    if not is_creator(call.from_user.id):
+        safe_answer_callback_query(call.id, "Эта команда доступна только создателю.", show_alert=True)
+        return
+    safe_answer_callback_query(call.id)
+    if call.data == "old_res_return_no":
+        safe_edit_message_text(
+            bot, logger=logger, chat_id=call.message.chat.id, message_id=call.message.message_id,
+            text="Отменено.",
+        )
+        return
+    safe_edit_message_text(
+        bot, logger=logger, chat_id=call.message.chat.id, message_id=call.message.message_id,
+        text="Возвращаю старые брони на канал, это займёт несколько минут…",
+    )
+    threading.Thread(
+        target=run_old_reservations_return,
+        args=(call.message.chat.id,),
+        name="old-reservations-return",
+        daemon=True,
+    ).start()
+
+
 # Callback для инлайн-кнопок "Просмотреть корзину"
 @bot.callback_query_handler(func=lambda call: callback_data_startswith(call, "view_cart_"))
 def callback_view_cart(call):
@@ -11655,11 +11844,18 @@ class LabelPrintApiHandler(BaseHTTPRequestHandler):
             return
         try:
             if self.path == "/api/labels/next":
-                self.write_json(200, {"job": claim_next_label_print_job()})
+                job = claim_next_label_print_job()
+                if job:
+                    logger.info("Label print job id=%s taken by %s", job["id"], self.client_address[0])
+                self.write_json(200, {"job": job})
                 return
             match = re.fullmatch(r"/api/labels/(\d+)/result", self.path)
             if match:
                 body = self.read_json()
+                logger.info(
+                    "Label print job id=%s result ok=%s printer=%s from %s",
+                    match.group(1), bool(body.get("ok")), body.get("printer") or "-", self.client_address[0],
+                )
                 found = finish_label_print_job(int(match.group(1)), bool(body.get("ok")), body.get("error"))
                 self.write_json(200 if found else 404, {"ok": found})
                 return
@@ -11716,6 +11912,32 @@ def build_delivery_collection_finish_keyboard(delivery_id, page=0):
     return keyboard
 
 
+def find_live_delivery_entry_for_orphan_item(session, item, collector_user_id):
+    """Товар из старого сообщения, у которого сборка уже не существует.
+
+    Привязываем его только к корзине этого же клиента (или основной корзины, с которой он
+    объединён) и только если товар всё ещё в корзине. Иначе «Положил» на старом сообщении
+    добавил бы его цену к сумме другого клиента, которого собирают сейчас.
+    """
+    if not item.phone or item.reservation_id is None:
+        return None
+    if not session.query(Reservations.id).filter(Reservations.id == item.reservation_id).first():
+        return None
+    item_phone = normalize_phone(item.phone) or item.phone
+    owner_phones = set(phone_variants(item_phone))
+    owner_merge = find_delivery_cart_merge_by_extra_phone(session, item_phone)
+    if owner_merge and owner_merge.main_phone:
+        owner_phones.update(phone_variants(owner_merge.main_phone))
+    live_entries = session.query(ForDelivery).filter(
+        ForDelivery.collector_user_id == collector_user_id,
+    ).with_for_update().all()
+    for entry in live_entries:
+        root = get_delivery_root_entry(session, entry, lock=True) or entry
+        if normalize_phone(root.phone) in owner_phones or root.phone in owner_phones:
+            return root
+    return None
+
+
 @bot.callback_query_handler(func=lambda call: callback_data_startswith(call, "delivery_item_placed_"))
 def mark_delivery_collection_item_placed(call):
     if not has_role(call.from_user.id, DELIVERY_COLLECTION_ROLES):
@@ -11738,19 +11960,8 @@ def mark_delivery_collection_item_placed(call):
             ForDelivery.id == item.delivery_id,
         ).with_for_update().first()
         if not delivery_entry:
-            live_entries = session.query(ForDelivery).filter(
-                ForDelivery.collector_user_id == call.from_user.id,
-            ).with_for_update().all()
-            if item.phone:
-                phone_set = set(phone_variants(item.phone))
-                phone_matches = [
-                    entry for entry in live_entries
-                    if normalize_phone(entry.phone) in phone_set or entry.phone in phone_set
-                ]
-                if phone_matches:
-                    live_entries = phone_matches
-            if live_entries:
-                delivery_entry = get_delivery_root_entry(session, live_entries[0], lock=True) or live_entries[0]
+            delivery_entry = find_live_delivery_entry_for_orphan_item(session, item, call.from_user.id)
+            if delivery_entry:
                 item.delivery_id = delivery_entry.id
         if not delivery_entry:
             safe_answer_callback_query(call.id, "Сборка уже завершена или удалена.", show_alert=True)
