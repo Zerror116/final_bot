@@ -75,6 +75,7 @@ def run_schema_migrations():
     run_migration("031_delivery_broadcast_summary_parts", ensure_delivery_broadcast_summary_parts)
     run_migration("032_posts_first_created_at", ensure_posts_first_created_at)
     run_migration("033_label_print_jobs", ensure_label_print_jobs)
+    run_migration("034_deleted_post_snapshots_reused_ids", allow_reused_post_id_snapshots)
 
 
 def ensure_schema_migrations():
@@ -482,6 +483,21 @@ def ensure_posts_first_created_at():
                     text(f"UPDATE {table} SET first_created_at = :value WHERE {id_column} = :post_id"),
                     {"value": min(candidates), "post_id": post_id},
                 )
+
+
+def allow_reused_post_id_snapshots():
+    # ID поста переиспользуется, поэтому снимков с одним post_id может быть несколько.
+    with engine.begin() as connection:
+        if engine.dialect.name == "postgresql":
+            connection.execute(text(
+                "ALTER TABLE deleted_post_snapshots "
+                "DROP CONSTRAINT IF EXISTS uq_deleted_post_snapshots_post_id"
+            ))
+        connection.execute(text("DROP INDEX IF EXISTS uq_deleted_post_snapshots_post_id"))
+        connection.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_deleted_post_snapshots_post_id "
+            "ON deleted_post_snapshots (post_id)"
+        ))
 
 
 def ensure_label_print_jobs():

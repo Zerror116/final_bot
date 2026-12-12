@@ -19,19 +19,21 @@ POST_ID_RESERVATION_TTL = timedelta(hours=6)
 POST_ID_RESERVATION_ATTEMPTS = 10
 
 
-USED_POST_ID_TABLES = (
-    ("posts", "id"),
-    ("post_id_reservations", "post_id"),
-    ("reservations", "post_id"),
-    ("temp_fulfilled", "post_id"),
-    ("in_delivery", "post_id"),
-    ("temp_reservations", "post_id"),
-    ("delivery_collection_items", "post_id"),
-    ("missing_delivery_items", "post_id"),
-    ("deleted_post_snapshots", "post_id"),
-    ("revision_logs", "post_id"),
+# ID занят, пока товар "живой": пост, бронь, доставка, сборка или ненайденный товар.
+# История (проданные/удалённые товары, ревизии, снимки) ID не держит — он переиспользуется.
+ACTIVE_POST_ID_SQL = (
+    "SELECT post_id AS id FROM reservations WHERE post_id > 0",
+    "SELECT post_id AS id FROM temp_fulfilled WHERE post_id > 0",
+    "SELECT post_id AS id FROM in_delivery WHERE post_id > 0",
+    "SELECT post_id AS id FROM temp_reservations WHERE post_id > 0",
+    "SELECT post_id AS id FROM delivery_collection_items WHERE post_id > 0"
+    " AND delivery_id IN (SELECT id FROM for_delivery)",
+    "SELECT post_id AS id FROM missing_delivery_items WHERE post_id > 0 AND status = 'missing'",
 )
-HISTORICAL_POST_ID_TABLES = USED_POST_ID_TABLES[2:]
+USED_POST_ID_SQL = "\nUNION\n".join((
+    "SELECT id FROM posts WHERE id > 0",
+    "SELECT post_id AS id FROM post_id_reservations WHERE post_id > 0",
+) + ACTIVE_POST_ID_SQL)
 
 
 def samara_now_naive():
@@ -148,27 +150,9 @@ class Posts(AbstractModel):
         for attempt in range(1, max_attempts + 1):
             now = samara_now_naive()
             with Session(bind=engine) as session:
-                reserved_post_id = session.execute(text("""
+                reserved_post_id = session.execute(text(f"""
                     WITH used_ids AS (
-                        SELECT id FROM posts WHERE id > 0
-                        UNION
-                        SELECT post_id AS id FROM post_id_reservations WHERE post_id > 0
-                        UNION
-                        SELECT post_id AS id FROM reservations WHERE post_id > 0
-                        UNION
-                        SELECT post_id AS id FROM temp_fulfilled WHERE post_id > 0
-                        UNION
-                        SELECT post_id AS id FROM in_delivery WHERE post_id > 0
-                        UNION
-                        SELECT post_id AS id FROM temp_reservations WHERE post_id > 0
-                        UNION
-                        SELECT post_id AS id FROM delivery_collection_items WHERE post_id > 0
-                        UNION
-                        SELECT post_id AS id FROM missing_delivery_items WHERE post_id > 0
-                        UNION
-                        SELECT post_id AS id FROM deleted_post_snapshots WHERE post_id > 0
-                        UNION
-                        SELECT post_id AS id FROM revision_logs WHERE post_id > 0
+                        {USED_POST_ID_SQL}
                     ),
                     candidates AS (
                         SELECT 1 AS id
@@ -221,11 +205,11 @@ class Posts(AbstractModel):
         return True
 
     @staticmethod
-    def post_id_has_any_links(session, post_id):
+    def post_id_has_active_links(session, post_id):
         post_id = int(post_id)
-        for table_name, column_name in HISTORICAL_POST_ID_TABLES:
+        for sql in ACTIVE_POST_ID_SQL:
             exists = session.execute(
-                text(f"SELECT 1 FROM {table_name} WHERE {column_name} = :post_id LIMIT 1"),
+                text(f"SELECT 1 FROM ({sql}) AS active_ids WHERE id = :post_id LIMIT 1"),
                 {"post_id": post_id},
             ).first()
             if exists:
@@ -262,8 +246,8 @@ class Posts(AbstractModel):
                 raise ValueError(f"ID {post_id} уже зарезервирован для другого поста.")
             if session.query(Posts.id).filter(Posts.id == post_id).first():
                 raise ValueError(f"ID {post_id} уже занят другим товаром.")
-            if Posts.post_id_has_any_links(session, post_id):
-                raise ValueError(f"ID {post_id} уже используется в истории товара.")
+            if Posts.post_id_has_active_links(session, post_id):
+                raise ValueError(f"ID {post_id} ещё занят бронью или доставкой.")
 
             normalized_shelf = normalize_shelf(shelf)
             post_created_at = normalize_post_created_at(created_at)

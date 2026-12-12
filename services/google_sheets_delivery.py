@@ -121,6 +121,7 @@ def get_delivery_sheet_config():
         "amount_column": os.environ.get("GOOGLE_SHEETS_AMOUNT_COLUMN", "C").strip().upper() or "C",
         "collector_column": os.environ.get("GOOGLE_SHEETS_COLLECTOR_COLUMN", "I").strip().upper() or "I",
         "label_count_column": os.environ.get("GOOGLE_SHEETS_LABEL_COUNT_COLUMN", "J").strip().upper() or "J",
+        "client_name_column": os.environ.get("GOOGLE_SHEETS_CLIENT_NAME_COLUMN", "B").strip().upper() or "B",
         "first_data_row": get_int_env("GOOGLE_SHEETS_FIRST_DATA_ROW", 2, minimum=1),
         "service_account_file": os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "").strip(),
     }
@@ -745,3 +746,35 @@ def update_delivery_label_counter(phone, add_labels=0, finished=None):
             body={"values": [[new_value]]},
         ).execute()
     return {"row": row_number, "value": new_value if new_value is not None else current_value}
+
+
+DELIVERY_CLIENT_NAME_COLLECTING_COLOR = {"red": 1, "green": 0, "blue": 0}
+DELIVERY_CLIENT_NAME_DEFAULT_COLOR = {"red": 0, "green": 0, "blue": 0}
+
+
+def update_delivery_client_name_color(phone, collecting):
+    """Столбец B: имя клиента красное, пока его собирают, и снова чёрное после сборки или отмены."""
+    config = get_delivery_sheet_config()
+    service = get_delivery_sheets_service(config)
+    row_number = find_delivery_sheet_row(service, config, phone)
+    sheet_id = find_sheet_id(service, config["spreadsheet_id"], config["worksheet"])
+    column_index = column_to_index(config["client_name_column"])
+    color = DELIVERY_CLIENT_NAME_COLLECTING_COLOR if collecting else DELIVERY_CLIENT_NAME_DEFAULT_COLOR
+    service.spreadsheets().batchUpdate(
+        spreadsheetId=config["spreadsheet_id"],
+        body={"requests": [{
+            "repeatCell": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "startRowIndex": row_number - 1,
+                    "endRowIndex": row_number,
+                    "startColumnIndex": column_index,
+                    "endColumnIndex": column_index + 1,
+                },
+                "cell": {"userEnteredFormat": {"textFormat": {"foregroundColor": color}}},
+                # Меняем только цвет букв: жирность, размер и заливка остаются как были.
+                "fields": "userEnteredFormat.textFormat.foregroundColor",
+            },
+        }]},
+    ).execute()
+    return {"row": row_number, "collecting": bool(collecting)}

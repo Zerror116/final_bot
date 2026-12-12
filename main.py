@@ -82,6 +82,7 @@ from services.google_sheets_delivery import (
     DeliverySheetError,
     add_delivery_amount,
     sync_payroll_sheet_week,
+    update_delivery_client_name_color,
     update_delivery_label_counter,
     write_delivery_collector_name,
 )
@@ -2067,7 +2068,7 @@ def get_post_or_snapshot(session, post_id):
 
     snapshot = session.query(DeletedPostSnapshot).filter(
         DeletedPostSnapshot.post_id == post_id,
-    ).first()
+    ).order_by(DeletedPostSnapshot.deleted_at.desc(), DeletedPostSnapshot.id.desc()).first()
     return product_view_from_snapshot(snapshot)
 
 
@@ -2084,7 +2085,7 @@ def get_posts_or_snapshots_by_ids(session, post_ids):
     if missing_ids:
         for snapshot in session.query(DeletedPostSnapshot).filter(
             DeletedPostSnapshot.post_id.in_(missing_ids),
-        ).all():
+        ).order_by(DeletedPostSnapshot.deleted_at.asc(), DeletedPostSnapshot.id.asc()).all():
             products_by_id[snapshot.post_id] = product_view_from_snapshot(snapshot)
 
     return products_by_id
@@ -5546,13 +5547,20 @@ def load_posts_for_preview(user_id):
     if not posts:
         return []
     with Session(bind=engine) as session:
-        revised_ids = {
-            row[0]
-            for row in session.query(RevisionLog.post_id).filter(
+        last_revision_by_id = dict(
+            session.query(RevisionLog.post_id, func.max(RevisionLog.created_at)).filter(
                 RevisionLog.post_id.in_([post.id for post in posts]),
-            ).distinct().all()
-        }
-    return [post for post in posts if post.id not in revised_ids]
+            ).group_by(RevisionLog.post_id).all()
+        )
+
+    def revised_in_this_lifetime(post):
+        last_revision_at = last_revision_by_id.get(post.id)
+        if last_revision_at is None:
+            return False
+        lifetime_start = post_lifetime_start(post)
+        return lifetime_start is None or last_revision_at >= lifetime_start
+
+    return [post for post in posts if not revised_in_this_lifetime(post)]
 
 
 def posts_preview_delay_seconds(total_count):
@@ -6083,13 +6091,11 @@ def send_channel_post_with_retries(post, caption, markup, source):
             time.sleep(wait_seconds)
 
 
-def resolve_archive_creator_user_id(session, post_id, fallback_chat_id):
-    revision = (
-        session.query(RevisionLog.auditor_user_id)
-        .filter(RevisionLog.post_id == int(post_id))
-        .order_by(RevisionLog.created_at.desc(), RevisionLog.id.desc())
-        .first()
-    )
+def resolve_archive_creator_user_id(session, post_id, fallback_chat_id, since=None):
+    query = session.query(RevisionLog.auditor_user_id).filter(RevisionLog.post_id == int(post_id))
+    if since is not None:
+        query = query.filter(RevisionLog.created_at >= since)
+    revision = query.order_by(RevisionLog.created_at.desc(), RevisionLog.id.desc()).first()
     if revision and revision.auditor_user_id:
         return revision.auditor_user_id
     return fallback_chat_id
@@ -6146,7 +6152,9 @@ def publish_unsent_posts_to_channel(notify_chat_id=None, source="manual"):
                     )
                     continue
                 photo = live.photo
-                creator_user_id = resolve_archive_creator_user_id(session, post_id, live.chat_id)
+                creator_user_id = resolve_archive_creator_user_id(
+                    session, post_id, live.chat_id, since=post_lifetime_start(live),
+                )
                 caption = build_channel_post_caption(live)
                 markup = build_channel_post_markup(live)
                 publish_post = SimpleNamespace(id=live.id, photo=live.photo)
@@ -6266,7 +6274,7 @@ def load_payroll_post_rows(session, start_at, end_at):
         Posts.first_created_at >= start_at,
         Posts.first_created_at < end_at,
     ).all()
-    live_ids = {row[0] for row in rows}
+    live_keys = {(row[0], row[2]) for row in rows}
     deleted_rows = session.query(
         DeletedPostSnapshot.post_id,
         DeletedPostSnapshot.chat_id,
@@ -6281,7 +6289,7 @@ def load_payroll_post_rows(session, start_at, end_at):
     result.extend(
         SimpleNamespace(id=row[0], chat_id=row[1], created_at=row[2])
         for row in deleted_rows
-        if row[0] not in live_ids
+        if (row[0], row[2]) not in live_keys
     )
     return result
 
@@ -8208,13 +8216,22 @@ def handle_archive_delivery_clear_confirmation(call):
     )
 
 
+def post_lifetime_start(post):
+    """Когда этот товар появился под своим ID: ID переиспользуется, история старше — чужая."""
+    return getattr(post, "first_created_at", None) or getattr(post, "created_at", None)
+
+
 def ensure_deleted_post_snapshot(session, post, reason):
     if not post:
         return False
 
-    existing = session.query(DeletedPostSnapshot.id).filter(
+    existing_query = session.query(DeletedPostSnapshot.id).filter(
         DeletedPostSnapshot.post_id == post.id,
-    ).first()
+    )
+    lifetime_start = post_lifetime_start(post)
+    if lifetime_start is not None:
+        existing_query = existing_query.filter(DeletedPostSnapshot.deleted_at >= lifetime_start)
+    existing = existing_query.first()
     if existing:
         return False
 
@@ -8243,9 +8260,12 @@ def ensure_missing_delivery_item_snapshot(session, item, reason="missing_deliver
     if post_exists:
         return False
 
-    existing = session.query(DeletedPostSnapshot.id).filter(
+    existing_query = session.query(DeletedPostSnapshot.id).filter(
         DeletedPostSnapshot.post_id == item.post_id,
-    ).first()
+    )
+    if item.missing_at is not None:
+        existing_query = existing_query.filter(DeletedPostSnapshot.deleted_at >= item.missing_at)
+    existing = existing_query.first()
     if existing:
         return False
 
@@ -11308,7 +11328,10 @@ def release_delivery_collection_client(call):
         delivery_entry = session.query(ForDelivery).filter(
             ForDelivery.id == delivery_id,
         ).with_for_update().first()
+        name_color_phone = None
         if delivery_entry:
+            if delivery_entry.collector_user_id:
+                name_color_phone = get_delivery_sheet_phone(session, delivery_entry=delivery_entry)
             released, collector_name = release_delivery_collection_entry(session, delivery_entry, call.from_user)
             session.commit()
         else:
@@ -11316,6 +11339,7 @@ def release_delivery_collection_client(call):
 
     if released:
         safe_answer_callback_query(call.id)
+        queue_delivery_client_name_color(name_color_phone, collecting=False)
     else:
         safe_answer_callback_query(
             call.id,
@@ -11427,6 +11451,7 @@ def open_delivery_collection_client(call, delivery_id, page):
             delivery_id = delivery_entry.id
             apply_persistent_cart_merges_for_phone(session, delivery_entry.phone, lock=False)
             refresh_stale_uncollected_delivery_entry(session, delivery_entry)
+            was_collecting = bool(delivery_entry.collector_user_id)
             claimed, collector_name = claim_delivery_collection_entry(session, delivery_entry, call.from_user)
             if not claimed:
                 session.commit()
@@ -11474,6 +11499,9 @@ def open_delivery_collection_client(call, delivery_id, page):
             report_items = build_delivery_collection_report_items_from_collection_items(items)
             label_phone = delivery_entry.phone
             label_name = delivery_entry.name
+            name_color_phone = (
+                None if was_collecting else get_delivery_sheet_phone(session, delivery_entry=delivery_entry)
+            )
             session.commit()
     except Exception as exc:
         if not is_transient_database_error(exc):
@@ -11487,6 +11515,7 @@ def open_delivery_collection_client(call, delivery_id, page):
         return
 
     safe_answer_callback_query(call.id)
+    queue_delivery_client_name_color(name_color_phone, collecting=True)
     if label_print_api_enabled():
         enqueue_label_print_job(delivery_id, label_phone, label_name, call.from_user.id, source="auto")
     collector_sheet_ok, _delivery_entry = add_delivery_collector_name_to_sheet(delivery_id)
@@ -11655,10 +11684,22 @@ label_counter_worker_started = False
 
 def queue_delivery_label_counter(phone, add_labels=0, finished=None):
     """Столбец J онлайн-таблицы: сколько наклеек напечатано («1», «2»), после сборки — «2м»."""
-    global label_counter_worker_started
     if not phone:
         return
-    label_counter_queue.put((phone, int(add_labels or 0), finished))
+    label_counter_queue.put(("counter", phone, int(add_labels or 0), finished))
+    start_label_counter_worker()
+
+
+def queue_delivery_client_name_color(phone, collecting):
+    """Столбец B онлайн-таблицы: имя клиента красное, пока его собирают."""
+    if not phone:
+        return
+    label_counter_queue.put(("name_color", phone, bool(collecting), None))
+    start_label_counter_worker()
+
+
+def start_label_counter_worker():
+    global label_counter_worker_started
     with label_counter_worker_lock:
         if label_counter_worker_started:
             return
@@ -11668,15 +11709,21 @@ def queue_delivery_label_counter(phone, add_labels=0, finished=None):
 
 def label_counter_worker_loop():
     while True:
-        phone, add_labels, finished = label_counter_queue.get()
+        task, phone, value, finished = label_counter_queue.get()
         for attempt in range(1, LABEL_COUNTER_SHEET_ATTEMPTS + 1):
             db_lock_connection = None
             failed = False
             try:
                 with delivery_sheet_sync_lock:
                     db_lock_connection = acquire_delivery_sheet_db_lock()
-                    result = update_delivery_label_counter(phone, add_labels=add_labels, finished=finished)
-                logger.info("Label counter sheet updated row=%s value=%s", result["row"], result["value"])
+                    if task == "name_color":
+                        result = update_delivery_client_name_color(phone, collecting=value)
+                    else:
+                        result = update_delivery_label_counter(phone, add_labels=value, finished=finished)
+                if task == "name_color":
+                    logger.info("Client name color updated row=%s collecting=%s", result["row"], result["collecting"])
+                else:
+                    logger.info("Label counter sheet updated row=%s value=%s", result["row"], result["value"])
             except DeliverySheetError as exc:
                 logger.warning("Label counter sheet update skipped phone=%s: %s", phone, exc)
             except Exception:
@@ -12701,6 +12748,7 @@ def finish_delivery_collection(delivery_id, collector_user_id=None, move_unplace
         session.delete(delivery_entry)
         session.commit()
     queue_delivery_label_counter(label_counter_phone, add_labels=0, finished=True)
+    queue_delivery_client_name_color(label_counter_phone, collecting=False)
 
     for post_id in affected_missing_post_ids:
         post = Posts.get_row_by_id(post_id)
@@ -13528,7 +13576,7 @@ def build_manual_audit_card(session, post_id):
     post = session.query(Posts).filter(Posts.id == post_id).first()
     snapshot = session.query(DeletedPostSnapshot).filter(
         DeletedPostSnapshot.post_id == post_id,
-    ).first()
+    ).order_by(DeletedPostSnapshot.deleted_at.desc(), DeletedPostSnapshot.id.desc()).first()
     purchases = collect_manual_audit_purchases(session, post_id)
     in_database = post is not None
     purchased = bool(purchases) or post_has_manual_audit_purchases(session, post_id)

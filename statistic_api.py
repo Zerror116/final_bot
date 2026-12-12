@@ -211,7 +211,8 @@ def calculate_statistics_snapshot(current=None):
                 "WHERE s.first_created_at >= %s AND s.first_created_at < %s "
                 "AND s.first_created_at::time <> TIME '00:00:00' "
                 "AND s.reason LIKE 'delivery_cleanup%%' "
-                "AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.id = s.post_id)",
+                "AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.id = s.post_id "
+                "AND p.first_created_at = s.first_created_at)",
                 (query_start, query_end, query_start, query_end),
             )
             posts = cursor.fetchall()

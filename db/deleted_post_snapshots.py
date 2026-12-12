@@ -1,7 +1,7 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import BIGINT, Boolean, DateTime, Index, Integer, String, UniqueConstraint
+from sqlalchemy import BIGINT, Boolean, DateTime, Index, Integer, String
 from sqlalchemy.orm import mapped_column
 
 from .db import AbstractModel
@@ -17,7 +17,6 @@ def local_now_naive():
 class DeletedPostSnapshot(AbstractModel):
     __tablename__ = "deleted_post_snapshots"
     __table_args__ = (
-        UniqueConstraint("post_id", name="uq_deleted_post_snapshots_post_id"),
         Index("ix_deleted_post_snapshots_post_id", "post_id"),
         Index("ix_deleted_post_snapshots_created_at", "created_at"),
     )

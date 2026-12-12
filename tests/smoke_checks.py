@@ -3335,21 +3335,45 @@ def test_post_id_labels_for_new_posts_and_delivery_collection():
         "SELECT post_id AS id FROM in_delivery WHERE post_id > 0",
         "SELECT post_id AS id FROM temp_reservations WHERE post_id > 0",
         "SELECT post_id AS id FROM delivery_collection_items WHERE post_id > 0",
-        "SELECT post_id AS id FROM missing_delivery_items WHERE post_id > 0",
-        "SELECT post_id AS id FROM deleted_post_snapshots WHERE post_id > 0",
-        "SELECT post_id AS id FROM revision_logs WHERE post_id > 0",
+        " AND delivery_id IN (SELECT id FROM for_delivery)",
+        "SELECT post_id AS id FROM missing_delivery_items WHERE post_id > 0 AND status = 'missing'",
+        "{USED_POST_ID_SQL}",
         "SELECT id + 1 FROM used_ids",
         "PostIdReservation(",
         "except IntegrityError:",
         "def release_reserved_id(post_id, chat_id=None):",
-        "def post_id_has_any_links(session, post_id):",
+        "def post_id_has_active_links(session, post_id):",
         "post_id: int = None",
         "id=post_id",
         "ID {post_id} уже занят другим товаром.",
-        "ID {post_id} уже используется в истории товара.",
+        "ID {post_id} ещё занят бронью или доставкой.",
     ]:
         if marker not in posts_text:
             raise AssertionError(f"post id reservation marker missing {marker}")
+    # ID проданных/удалённых товаров переиспользуется: история ID не держит.
+    for forbidden in [
+        "FROM deleted_post_snapshots WHERE post_id > 0",
+        "FROM revision_logs WHERE post_id > 0",
+        "post_id_has_any_links",
+    ]:
+        if forbidden in posts_text:
+            raise AssertionError(f"post id reuse must ignore history: {forbidden}")
+    for marker in [
+        "def post_lifetime_start(post):",
+        "DeletedPostSnapshot.deleted_at >= lifetime_start",
+        "def revised_in_this_lifetime(post):",
+        "since=post_lifetime_start(live)",
+        "live_keys = {(row[0], row[2]) for row in rows}",
+        "order_by(DeletedPostSnapshot.deleted_at.desc(), DeletedPostSnapshot.id.desc()).first()",
+    ]:
+        if marker not in main_text:
+            raise AssertionError(f"post id reuse history marker missing {marker}")
+    if "UniqueConstraint" in (ROOT / "db" / "deleted_post_snapshots.py").read_text(encoding="utf-8"):
+        raise AssertionError("deleted post snapshots must allow reused post ids")
+    if '"034_deleted_post_snapshots_reused_ids"' not in db_init_text:
+        raise AssertionError("snapshot unique index drop migration missing")
+    if "p.first_created_at = s.first_created_at" not in (ROOT / "statistic_api.py").read_text(encoding="utf-8"):
+        raise AssertionError("statistic api must dedupe snapshots by post lifetime")
     if "pg_advisory_xact_lock" in posts_text:
         raise AssertionError("post id reservation must not use advisory locks")
 
@@ -4423,6 +4447,32 @@ def test_delivery_cart_merge_has_back_button():
     assert "reply_markup=delivery_cart_merge_keyboard()" in start_block
 
 
+def test_delivery_client_name_turns_red_while_collecting():
+    main_text = MAIN.read_text(encoding="utf-8")
+    sheets_text = (ROOT / "services" / "google_sheets_delivery.py").read_text(encoding="utf-8")
+    for marker in [
+        '"client_name_column": os.environ.get("GOOGLE_SHEETS_CLIENT_NAME_COLUMN", "B")',
+        "def update_delivery_client_name_color(phone, collecting):",
+        '"fields": "userEnteredFormat.textFormat.foregroundColor"',
+    ]:
+        if marker not in sheets_text:
+            raise AssertionError(f"client name color sheet marker missing {marker}")
+    for marker in [
+        "def queue_delivery_client_name_color(phone, collecting):",
+        "queue_delivery_client_name_color(name_color_phone, collecting=True)",
+        "queue_delivery_client_name_color(name_color_phone, collecting=False)",
+        "queue_delivery_client_name_color(label_counter_phone, collecting=False)",
+        "was_collecting = bool(delivery_entry.collector_user_id)",
+    ]:
+        if marker not in main_text:
+            raise AssertionError(f"client name color marker missing {marker}")
+    # Красим в фоне, после ответа на колбэк.
+    open_start = main_text.index("def open_delivery_collection_client(")
+    open_body = main_text[open_start:main_text.index("\ndef ", open_start + 10)]
+    if open_body.index("safe_answer_callback_query(call.id)\n    queue_delivery_client_name_color") < 0:
+        raise AssertionError("client name color must be queued after answering the callback")
+
+
 def test_delivery_finish_asks_confirmation():
     main_text = (ROOT / "main.py").read_text(encoding="utf-8")
     keyboard_block = main_text.split("def build_delivery_collection_finish_keyboard(", 1)[1].split("\n\n\n", 1)[0]
@@ -4592,6 +4642,7 @@ def main():
     test_delivery_label_counter_and_amount_age_limit()
     test_delivery_cart_merge_has_back_button()
     test_delivery_finish_asks_confirmation()
+    test_delivery_client_name_turns_red_while_collecting()
     test_phone_match_watch_logic()
     print("smoke checks ok")
 
