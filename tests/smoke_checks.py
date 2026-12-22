@@ -4437,6 +4437,32 @@ def test_delivery_label_counter_and_amount_age_limit():
         assert marker in main_text, marker
 
 
+def test_delivery_merge_scenarios():
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        env = {name: os.environ[name] for name in ("PATH", "HOME", "LANG") if name in os.environ}
+        env.update({
+            "DATABASE_URL": f"sqlite:///{Path(tmp_dir) / 'merge.sqlite'}",
+            "PATH_TO_CONFIG": str(Path(tmp_dir) / "missing-config.json"),
+            "ENV_FILE": str(Path(tmp_dir) / "missing.env"),
+            "BOT_TOKEN": "123:test",
+            "BOT_LINK": "test",
+            "CHANNEL_LINK": "test",
+            "SUPPORT_LINK": "test",
+            "ADMIN_USER_ID": "5",
+            "CHANNEL_ID": "-1",
+            "TARGET_GROUP_ID": "-2",
+            "ARCHIVE_ID": "-3",
+            "DELIVERY_ARCHIVE_ID": "-4",
+            "DELIVERY_CHANNEL_ID": "-5",
+        })
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tests" / "delivery_merge_scenarios.py")],
+            cwd=tmp_dir, env=env, text=True, capture_output=True, timeout=90,
+        )
+    if result.returncode != 0:
+        raise AssertionError(f"delivery merge scenarios failed:\n{result.stderr[-3000:]}")
+
+
 def test_delivery_cart_merge_has_back_button():
     main_text = (ROOT / "main.py").read_text(encoding="utf-8")
     for handler in ("def handle_delivery_cart_merge_main_input(", "def handle_delivery_cart_merge_extra_input("):
@@ -4641,6 +4667,7 @@ def main():
     test_pc_wake_markers()
     test_delivery_label_counter_and_amount_age_limit()
     test_delivery_cart_merge_has_back_button()
+    test_delivery_merge_scenarios()
     test_delivery_finish_asks_confirmation()
     test_delivery_client_name_turns_red_while_collecting()
     test_phone_match_watch_logic()

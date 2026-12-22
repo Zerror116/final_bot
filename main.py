@@ -2129,6 +2129,11 @@ def refresh_stale_uncollected_delivery_entry(session, delivery_entry):
         delivery_entry.collector_user_id = None
         delivery_entry.collector_name = None
         delivery_entry.collection_started_at = None
+        if delivery_entry.id and not delivery_entry.merged_into_delivery_id:
+            for extra_entry in session.query(ForDelivery).filter(
+                ForDelivery.merged_into_delivery_id == delivery_entry.id,
+            ).all():
+                extra_entry.delivery_cutoff_at = campaign_cutoff
 
     delivery_entry.total_sum = calculate_delivery_entry_actual_total(session, delivery_entry)
     return delivery_entry
@@ -4583,7 +4588,13 @@ def cleanup_or_refresh_for_delivery_by_phone(session, phone):
             related_user_ids,
             get_delivery_cutoff_at(delivery_entry),
         )
-        if processed_sum < DELIVERY_THRESHOLD:
+        group_sum = calculate_merged_delivery_total_for_phone(
+            session,
+            normalized_phone,
+            delivery_entry.user_id,
+            get_delivery_cutoff_at(delivery_entry),
+        )
+        if processed_sum <= 0 or group_sum < DELIVERY_THRESHOLD:
             if delivery_entry.collector_user_id or delivery_entry_has_collection_items(session, delivery_entry):
                 continue
             entries_to_remove.append(delivery_entry)
@@ -7276,7 +7287,7 @@ def get_delivery_collectable_sum_for_user(session, user_id, cutoff_at=None):
     cutoff_at = cutoff_at or delivery_campaign_cutoff_at()
     client = session.query(Clients).filter(Clients.user_id == user_id).first()
     phone = normalize_phone(client.phone if client else None)
-    return calculate_delivery_total_for_phone(session, phone, user_id, cutoff_at)
+    return calculate_merged_delivery_total_for_phone(session, phone, user_id, cutoff_at)
 
 
 def reject_delivery_below_threshold(user_id, collectable_sum, message_id=None):
@@ -8952,6 +8963,10 @@ def calculate_for_delivery(cutoff_at=None):
         if cutoff_at:
             query = query.filter(or_(Reservations.fulfilled_at == None, Reservations.fulfilled_at <= cutoff_at))
         rows = query.all()
+        main_phone_by_extra = {
+            normalize_phone(merge_row.extra_phone): normalize_phone(merge_row.main_phone)
+            for merge_row in session.query(DeliveryCartMerge).all()
+        }
 
     if not rows:
         logger.info("Delivery broadcast: no fulfilled reservations found.")
@@ -8974,10 +8989,16 @@ def calculate_for_delivery(cutoff_at=None):
         group["total_amount"] += max(calculate_order_amount(reservation, post), 0)
         group["clients"][client.id] = client
 
+    # У объединённых корзин порог общий.
+    merged_totals = {}
+    for phone, group in grouped_by_phone.items():
+        main_phone = main_phone_by_extra.get(phone, phone)
+        merged_totals[main_phone] = merged_totals.get(main_phone, 0) + group["total_amount"]
+
     delivery_users = []
     for phone, group in grouped_by_phone.items():
         total_amount = group["total_amount"]
-        if total_amount < DELIVERY_THRESHOLD:
+        if merged_totals[main_phone_by_extra.get(phone, phone)] < DELIVERY_THRESHOLD:
             logger.info(
                 "Delivery broadcast: phone %s skipped, total %s below threshold %s.",
                 phone,
@@ -9157,6 +9178,17 @@ def calculate_delivery_total_for_user_ids(session, related_user_ids, cutoff_at):
 def calculate_delivery_total_for_phone(session, phone, fallback_user_id, cutoff_at):
     related_user_ids = get_related_delivery_user_ids_by_phone(session, phone, fallback_user_id)
     return calculate_delivery_total_for_user_ids(session, related_user_ids, cutoff_at)
+
+
+def calculate_merged_delivery_total_for_phone(session, phone, fallback_user_id, cutoff_at):
+    """Сумма корзины вместе со всеми объединёнными с ней: порог доставки у них общий."""
+    user_ids = set(get_related_delivery_user_ids_by_phone(session, phone, fallback_user_id))
+    owner_merge = find_delivery_cart_merge_by_extra_phone(session, phone)
+    main_phone = owner_merge.main_phone if owner_merge else phone
+    user_ids.update(get_related_delivery_user_ids_by_phone(session, main_phone))
+    for merge_row in list_delivery_cart_merges_for_main(session, main_phone):
+        user_ids.update(get_related_delivery_user_ids_by_phone(session, merge_row.extra_phone))
+    return calculate_delivery_total_for_user_ids(session, sorted(user_ids), cutoff_at)
 
 
 def get_temp_fulfilled_for_reservation(session, reservation):
@@ -9398,6 +9430,16 @@ def visible_delivery_collection_query(session):
     return query
 
 
+def delivery_entry_collected_separately(session, delivery_entry):
+    """Корзину уже начали собирать саму по себе: до конца сборки она остаётся отдельной."""
+    if not delivery_entry or delivery_entry.merged_into_delivery_id:
+        return False
+    return bool(
+        delivery_entry.collector_user_id
+        or delivery_entry_has_collection_items(session, delivery_entry)
+    )
+
+
 def list_visible_delivery_collection_entries(session):
     entries = session.query(ForDelivery).order_by(
         ForDelivery.name,
@@ -9429,7 +9471,10 @@ def list_visible_delivery_collection_entries(session):
         entry_phone = normalize_phone(entry.phone)
         owner_merge = merge_by_extra_phone.get(entry_phone)
         if owner_merge:
-            if main_cart_has_items(owner_merge.main_phone):
+            if (
+                main_cart_has_items(owner_merge.main_phone)
+                and not delivery_entry_collected_separately(session, entry)
+            ):
                 continue
             visible.append(entry)
             continue
@@ -9444,6 +9489,8 @@ def list_visible_delivery_collection_entries(session):
 def resolve_delivery_collection_root_entry(session, delivery_entry, lock=False):
     if not delivery_entry:
         return None
+    if delivery_entry_collected_separately(session, delivery_entry):
+        return delivery_entry
     owner_merge = find_delivery_cart_merge_by_extra_phone(session, delivery_entry.phone)
     if owner_merge and delivery_main_cart_has_collectable_items(session, owner_merge.main_phone):
         main_entry = find_for_delivery_entry_by_phone(session, owner_merge.main_phone, lock=lock)
@@ -9508,6 +9555,32 @@ def unlink_for_delivery_extra_entry(session, extra_entry):
     extra_entry.collection_started_at = None
 
 
+def sync_delivery_group_cutoff(delivery_entries):
+    """У объединённых корзин один срез доставки — самый поздний."""
+    cutoff_at = max(get_delivery_cutoff_at(entry) for entry in delivery_entries)
+    for entry in delivery_entries:
+        entry.delivery_cutoff_at = cutoff_at
+
+
+def add_main_delivery_entry_for_extra(session, main_phone, extra_entry):
+    main_client = find_client_by_normalized_phone(session, main_phone)
+    cutoff_at = get_delivery_cutoff_at(extra_entry)
+    if not main_client or calculate_delivery_total_for_phone(
+        session, main_phone, main_client.user_id, cutoff_at,
+    ) <= 0:
+        return None
+    return upsert_for_delivery_entry(
+        session,
+        main_client.user_id,
+        main_client.name,
+        main_phone,
+        extra_entry.address or "",
+        0,
+        delivery_cutoff_at=cutoff_at,
+        apply_merges=False,
+    )
+
+
 def apply_persistent_cart_merges_for_phone(session, phone, lock=False):
     normalized_phone = normalize_phone(phone)
     if not normalized_phone:
@@ -9517,28 +9590,22 @@ def apply_persistent_cart_merges_for_phone(session, phone, lock=False):
     if owner_merge:
         main_entry = find_for_delivery_entry_by_phone(session, owner_merge.main_phone, lock=lock)
         extra_entry = find_for_delivery_entry_by_phone(session, normalized_phone, lock=lock)
-        if extra_entry and not delivery_main_cart_has_collectable_items(session, owner_merge.main_phone):
+        if not extra_entry:
+            return main_entry
+        if delivery_entry_collected_separately(session, extra_entry):
+            return extra_entry
+        if not main_entry:
+            main_entry = add_main_delivery_entry_for_extra(session, owner_merge.main_phone, extra_entry)
+        elif not delivery_entry_collected_separately(session, main_entry):
+            sync_delivery_group_cutoff([main_entry, extra_entry])
+            session.flush()
+        if not main_entry or not delivery_main_cart_has_collectable_items(session, owner_merge.main_phone):
             unlink_for_delivery_extra_entry(session, extra_entry)
             session.flush()
             return extra_entry
-        if (
-            main_entry
-            and extra_entry
-            and extra_entry.id != main_entry.id
-            and not main_entry.collector_user_id
-            and not delivery_entry_has_collection_items(session, main_entry)
-        ):
-            extra_group = get_delivery_collection_entries(session, extra_entry, lock=lock)
-            for child in extra_group:
-                if child.id == main_entry.id:
-                    continue
-                child.merged_into_delivery_id = main_entry.id
-                child.merge_order = owner_merge.merge_order or 1
-            extra_entry.merged_into_delivery_id = main_entry.id
-            extra_entry.merge_order = owner_merge.merge_order or 1
-            session.flush()
-            main_entry.total_sum = calculate_delivery_entry_actual_total(session, main_entry)
-        return extra_entry or main_entry
+        # Согласился любой из объединённых клиентов — собираем всю группу.
+        apply_persistent_cart_merges_for_phone(session, owner_merge.main_phone, lock=lock)
+        return extra_entry
 
     main_entry = find_for_delivery_entry_by_phone(session, normalized_phone, lock=lock)
     if not main_entry:
@@ -9549,10 +9616,21 @@ def apply_persistent_cart_merges_for_phone(session, phone, lock=False):
     main_entry.merged_into_delivery_id = None
     main_entry.merge_order = 0
     extra_rows = list_delivery_cart_merges_for_main(session, normalized_phone)
+    waiting_entries = [
+        entry
+        for entry in (
+            find_for_delivery_entry_by_phone(session, row.extra_phone, lock=lock) for row in extra_rows
+        )
+        if entry and not delivery_entry_collected_separately(session, entry)
+    ]
+    if waiting_entries:
+        sync_delivery_group_cutoff([main_entry, *waiting_entries])
+        session.flush()
     if extra_rows and not delivery_entry_has_own_collectable_items(session, main_entry):
         for extra_row in extra_rows:
             extra_entry = find_for_delivery_entry_by_phone(session, extra_row.extra_phone, lock=lock)
-            unlink_for_delivery_extra_entry(session, extra_entry)
+            if not delivery_entry_collected_separately(session, extra_entry):
+                unlink_for_delivery_extra_entry(session, extra_entry)
         session.flush()
         main_entry.total_sum = calculate_delivery_entry_actual_total(session, main_entry)
         return main_entry
@@ -9662,6 +9740,7 @@ def merge_or_unmerge_delivery_carts(session, main_phone, extra_phone_text):
         nested.merge_order = merge_order + offset
     session.flush()
     apply_persistent_cart_merges_for_phone(session, main_phone, lock=True)
+    apply_persistent_cart_merges_for_phone(session, extra_phone, lock=True)
 
     main_client = find_client_by_normalized_phone(session, main_phone)
     extra_labels = [
@@ -11448,8 +11527,9 @@ def open_delivery_collection_client(call, delivery_id, page):
                 return
 
             delivery_entry = resolve_delivery_collection_root_entry(session, delivery_entry, lock=True)
-            delivery_id = delivery_entry.id
             apply_persistent_cart_merges_for_phone(session, delivery_entry.phone, lock=False)
+            delivery_entry = resolve_delivery_collection_root_entry(session, delivery_entry, lock=True)
+            delivery_id = delivery_entry.id
             refresh_stale_uncollected_delivery_entry(session, delivery_entry)
             was_collecting = bool(delivery_entry.collector_user_id)
             claimed, collector_name = claim_delivery_collection_entry(session, delivery_entry, call.from_user)
@@ -12742,6 +12822,13 @@ def finish_delivery_collection(delivery_id, collector_user_id=None, move_unplace
                 extra_entry.collector_user_id = None
                 extra_entry.collector_name = None
                 extra_entry.collection_started_at = None
+                continue
+            extra_user_ids = set(get_related_delivery_user_ids(session, extra_entry))
+            extra_sum = delivery_entry_own_collectable_sum(session, extra_entry)
+            if extra_sum > 0 and not extra_user_ids & {item.user_id for item in items}:
+                # Товары этой корзины появились уже во время сборки: она собирается следующей.
+                unlink_for_delivery_extra_entry(session, extra_entry)
+                extra_entry.total_sum = extra_sum
                 continue
             session.delete(extra_entry)
         label_counter_phone = get_delivery_sheet_phone(session, delivery_entry=delivery_entry)
